@@ -1,48 +1,48 @@
 package middleware
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
-	"github.com/DahamiSathsarani/support-ticket-system/backend/controllers"
-	"github.com/DahamiSathsarani/support-ticket-system/backend/config"
 
+	"github.com/DahamiSathsarani/support-ticket-system/backend/auth"
+	"github.com/DahamiSathsarani/support-ticket-system/backend/models"
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v5"
+	"gorm.io/gorm"
 )
 
-func AuthMiddleware() gin.HandlerFunc {
+const userKey = "user"
+
+// Authenticate checks the token and loads the account behind it.
+func Authenticate(db *gorm.DB, tokens *auth.Tokens) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		authHeader := c.GetHeader("Authorization")
-
-		if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Authorization token required"})
-			c.Abort()
+		value, found := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+		if !found || value == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Please sign in"})
 			return
 		}
 
-		tokenString := strings.TrimPrefix(authHeader, "Bearer ")
-
-		token, err := jwt.ParseWithClaims(tokenString, &controllers.Claims{}, func(token *jwt.Token) (interface{}, error) {
-			return config.JwtSecret, nil
-		})
-
-		if err != nil || !token.Valid {
-			fmt.Println("JWT Error:", err)
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid or expired token"})
-			c.Abort()
+		userID, err := tokens.Parse(value)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Your session has expired. Please sign in again"})
 			return
 		}
 
-		claims, ok := token.Claims.(*controllers.Claims)
-		if !ok {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid token claims"})
-			c.Abort()
+		var user models.User
+		if err := db.First(&user, userID).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "This account no longer exists"})
+			return
+		} else if err != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Could not load your account"})
 			return
 		}
-		c.Set("userID", claims.UserID)
-		c.Set("role", claims.Role)
 
+		c.Set(userKey, &user)
 		c.Next()
 	}
+}
+
+// CurrentUser returns the signed-in account. Use it only behind Authenticate.
+func CurrentUser(c *gin.Context) *models.User {
+	return c.MustGet(userKey).(*models.User)
 }

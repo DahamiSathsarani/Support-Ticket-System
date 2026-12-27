@@ -1,66 +1,121 @@
 package controllers
 
 import (
+	"errors"
 	"net/http"
-	"github.com/DahamiSathsarani/support-ticket-system/backend/database"
+	"strings"
+
+	"github.com/DahamiSathsarani/support-ticket-system/backend/middleware"
 	"github.com/DahamiSathsarani/support-ticket-system/backend/models"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
-func GetUser(c *gin.Context) {
-	userID := c.GetUint("userID")
-
-	var user models.User
-	if err := database.DB.First(&user, userID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"id":    user.ID,
-		"name":  user.Name,
-		"email": user.Email,
-		"role":  user.Role,
-	})
+func (ctl *Controller) GetUser(c *gin.Context) {
+	c.JSON(http.StatusOK, middleware.CurrentUser(c))
 }
 
-func UpdatePassword(c *gin.Context) {
-	userID := c.GetUint("userID")
-
+func (ctl *Controller) UpdateProfile(c *gin.Context) {
 	var input struct {
-		OldPassword string `json:"old_password"`
-		NewPassword string `json:"new_password"`
+		Name string `json:"name" binding:"required,max=100"`
 	}
-
-	if err := c.ShouldBindJSON(&input); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	if !bind(c, &input) {
+		return
+	}
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		fail(c, http.StatusBadRequest, "Name is required")
 		return
 	}
 
-	var user models.User
-	if err := database.DB.First(&user, userID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User not found"})
+	user := middleware.CurrentUser(c)
+	if err := ctl.db.Model(user).Update("name", name).Error; err != nil {
+		serverError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, user)
+}
+
+func (ctl *Controller) UpdatePassword(c *gin.Context) {
+	var input struct {
+		OldPassword string `json:"old_password" binding:"required"`
+		NewPassword string `json:"new_password" binding:"required,min=8,max=72"`
+	}
+	if !bind(c, &input) {
 		return
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(input.OldPassword)); err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Old password is incorrect"})
+	user := middleware.CurrentUser(c)
+	if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(input.OldPassword)) != nil {
+		// 400 rather than 401, because the session itself is still valid
+		fail(c, http.StatusBadRequest, "Your current password is incorrect")
 		return
 	}
-
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(input.NewPassword), 10)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash new password"})
+	hash, ok := hashPassword(c, input.NewPassword)
+	if !ok {
 		return
 	}
-
-	user.Password = string(hashedPassword)
-	if err := database.DB.Save(&user).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update password"})
+	if err := ctl.db.Model(user).Update("password", hash).Error; err != nil {
+		serverError(c, err)
 		return
 	}
-
 	c.JSON(http.StatusOK, gin.H{"message": "Password updated successfully"})
 }
 
+func (ctl *Controller) GetUsers(c *gin.Context) {
+	users := []models.User{}
+	query := ctl.db.Order("name, id")
+	if role := c.Query("role"); role != "" {
+		query = query.Where("role = ?", role)
+	}
+	if err := query.Find(&users).Error; err != nil {
+		serverError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, users)
+}
+
+func (ctl *Controller) UpdateRole(c *gin.Context) {
+	id, ok := idParam(c)
+	if !ok {
+		return
+	}
+	var input struct {
+		Role string `json:"role" binding:"required,oneof=user agent admin"`
+	}
+	if !bind(c, &input) {
+		return
+	}
+	// This also keeps at least one admin in the system.
+	if id == middleware.CurrentUser(c).ID {
+		fail(c, http.StatusBadRequest, "You cannot change your own role")
+		return
+	}
+
+	var user models.User
+	err := ctl.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.First(&user, id).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&user).Update("role", input.Role).Error; err != nil {
+			return err
+		}
+		if input.Role == models.RoleAgent {
+			return nil
+		}
+		// Unfinished tickets go back to the queue when someone stops being an agent.
+		return tx.Model(&models.Ticket{}).
+			Where("assigned_to = ? AND status IN ?", id, []string{models.StatusOpen, models.StatusPending}).
+			Update("assigned_to", 0).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		fail(c, http.StatusNotFound, "User not found")
+		return
+	}
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, user)
+}

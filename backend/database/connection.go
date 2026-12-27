@@ -1,35 +1,59 @@
 package database
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"strings"
 
-	"github.com/joho/godotenv"
+	"github.com/DahamiSathsarani/support-ticket-system/backend/config"
+	"github.com/DahamiSathsarani/support-ticket-system/backend/models"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
-var DB *gorm.DB
-
-func Connect() {
-	err := godotenv.Load()
+// Connect opens the database and brings the tables up to date.
+func Connect(dsn string) (*gorm.DB, error) {
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+		Logger:                                   logger.Default.LogMode(logger.Error),
+		TranslateError:                           true,
+		DisableForeignKeyConstraintWhenMigrating: true, // assigned_to is 0 for unassigned tickets
+	})
 	if err != nil {
-		panic("Failed to load .env file")
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+	if err := db.AutoMigrate(&models.User{}, &models.Ticket{}, &models.Comment{}); err != nil {
+		return nil, fmt.Errorf("update tables: %w", err)
+	}
+	return db, nil
+}
+
+// EnsureAdmin creates the first admin from the settings when there is none.
+func EnsureAdmin(db *gorm.DB, cfg *config.Config) error {
+	if cfg.AdminEmail == "" || cfg.AdminPassword == "" {
+		return nil
 	}
 
-	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s sslmode=disable",
-		os.Getenv("DB_HOST"),
-		os.Getenv("DB_USER"),
-		os.Getenv("DB_PASSWORD"),
-		os.Getenv("DB_NAME"),
-		os.Getenv("DB_PORT"),
-	)
-
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
-	if err != nil {
-		panic("Failed to connect to database!")
+	var admins int64
+	if err := db.Model(&models.User{}).Where("role = ?", models.RoleAdmin).Count(&admins).Error; err != nil {
+		return err
+	}
+	if admins > 0 {
+		return nil
+	}
+	if len(cfg.AdminPassword) < 8 {
+		return errors.New("ADMIN_PASSWORD must be at least 8 characters")
 	}
 
-	DB = db
-	fmt.Println("Database connected successfully.")
+	hash, err := bcrypt.GenerateFromPassword([]byte(cfg.AdminPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+	return db.Create(&models.User{
+		Name:     cfg.AdminName,
+		Email:    strings.ToLower(strings.TrimSpace(cfg.AdminEmail)),
+		Password: string(hash),
+		Role:     models.RoleAdmin,
+	}).Error
 }
